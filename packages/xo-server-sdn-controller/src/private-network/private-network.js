@@ -157,7 +157,14 @@ export class PrivateNetwork {
     await this._reset()
 
     // Recreate star topology
-    await Promise.all(this._getHosts().map(host => this.addHost(host)))
+    //
+    // Only with the hosts which have the bridge of this network: a leg to another host would drop the
+    // frames sent there. The others are added when they are back (see _hostMetricsUpdated and _pifUpdated)
+    await Promise.all(
+      this._getHosts()
+        .filter(host => this._hostHasBridge(host))
+        .map(host => this.addHost(host))
+    )
     log.info('New star-center elected', {
       center: this.center.name_label,
       privateNetwork: this.uuid,
@@ -192,6 +199,11 @@ export class PrivateNetwork {
   _reset() {
     return Promise.all(
       this._getHosts().map(async host => {
+        // Don't delay the election until the connection to a dead host fails
+        if (!host.$metrics.live) {
+          return
+        }
+
         // Clean old ports and interfaces
         const hostClient = this.controller.ovsdbClients[host.$ref]
         if (hostClient === undefined) {
@@ -224,19 +236,19 @@ export class PrivateNetwork {
     return hosts
   }
 
-  _hostCanBeCenter(host) {
+  _hostHasBridge(host) {
     const pif = host.$PIFs.find(_ => _.network === this.networks[host.$pool.uuid].$ref)
     return pif?.currently_attached && host.$metrics.live
   }
 
   _findBestCenter() {
-    if (this._preferredCenter !== undefined && this._hostCanBeCenter(this._preferredCenter)) {
+    if (this._preferredCenter !== undefined && this._hostHasBridge(this._preferredCenter)) {
       return this._preferredCenter
     }
 
     // TODO: make it random
     for (const host of this._getHosts()) {
-      if (this._hostCanBeCenter(host)) {
+      if (this._hostHasBridge(host)) {
         return host
       }
     }

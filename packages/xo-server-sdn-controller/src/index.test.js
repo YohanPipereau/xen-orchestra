@@ -3,6 +3,7 @@ import { EventEmitter } from 'events'
 import { strict as assert } from 'node:assert'
 
 import createSdnController from './index.js'
+import { PrivateNetwork } from './private-network/private-network.js'
 
 const noop = () => undefined
 
@@ -250,9 +251,9 @@ describe('SDN controller reliability', () => {
       enabled: true,
       $metrics: { live: true },
       $pool: { uuid: poolUuid, $ref: `pool-ref-${poolUuid}`, $id: `${poolUuid}-id` },
-      // host-1 has no PIF on the private network: addHost fails on it,
-      // while host-2 is eligible and gets elected center
-      $PIFs: hostId === 'host-2' ? [{ network: `network-ref-${networkId}`, currently_attached: true }] : [],
+      // both hosts have the bridge, so host-1 is elected center, but no transport PIF: addHost
+      // fails on host-2
+      $PIFs: [{ network: `network-ref-${networkId}`, currently_attached: true }],
     })
     const host1 = createHost('host-1')
     const host2 = createHost('host-2')
@@ -265,7 +266,7 @@ describe('SDN controller reliability', () => {
         'xo:sdn-controller:private-network-uuid': networkUuid,
         'xo:sdn-controller:vni': '100',
       },
-      $PIFs: [{ $tunnel_access_PIF_of: [{ $transport_PIF: { ip_configuration_mode: 'static' } }] }],
+      $PIFs: [{ $tunnel_access_PIF_of: [{ $transport_PIF: { ip_configuration_mode: 'static', network: 'mgmt' } }] }],
       $pool: { uuid: poolUuid, $ref: `pool-ref-${poolUuid}`, $id: `${poolUuid}-id`, $xapi: xapi },
       $xapi: xapi,
     }
@@ -281,7 +282,7 @@ describe('SDN controller reliability', () => {
     xapi.getRecord = async () => testNetwork
 
     // OVSDB clients that reset fine; the addNetwork failure comes from the
-    // missing PIF of host-1, leaving the elected center (host-2) set without
+    // missing transport PIF of host-2, leaving the elected center (host-1) set without
     // being registered in _starCenters
     const ovsdbClient = { resetForNetwork: async () => undefined }
     controller.ovsdbClients = { [host1.$ref]: ovsdbClient, [host2.$ref]: ovsdbClient }
@@ -445,5 +446,157 @@ describe('the list of private networks', () => {
     await new Promise(resolve => setImmediate(resolve))
 
     assert.deepEqual(Object.keys(controller.privateNetworks), ['cross-pool-uuid'])
+  })
+})
+
+describe('a star when a host goes down', () => {
+  const IPS = { h0: '10.0.0.10', h1: '10.0.0.11', h2: '10.0.0.12' }
+
+  // One pool of 3 hosts, h2 is the preferred center. The fake OVSDB clients only record the legs.
+  function setup() {
+    const controller = createFakeController()
+    const xapi = createFakeXapi()
+    const hosts = {}
+    const legs = {}
+    const plugged = []
+
+    const network = { $ref: 'net', $id: 'net', uuid: 'net', $pool: { uuid: xapi.pool.uuid, $xapi: xapi }, $xapi: xapi }
+    network.other_config = { 'xo:sdn-controller:vni': '3' }
+
+    for (const [ref, IP] of Object.entries(IPS)) {
+      const accessPif = {
+        $ref: `${ref}-access`,
+        host: ref,
+        network: 'net',
+        $network: network,
+        currently_attached: true,
+      }
+      const transportPif = { network: 'mgmt', IP, ip_configuration_mode: 'Static' }
+      const tunnel = { access_PIF: accessPif.$ref, $transport_PIF: transportPif, set_status: async () => {} }
+      accessPif.$tunnel_access_PIF_of = [tunnel]
+      const metrics = { $id: `${ref}-metrics`, $ref: `${ref}-metrics`, $type: 'host_metrics', live: true, $xapi: xapi }
+      hosts[ref] = {
+        $ref: ref,
+        $id: ref,
+        $type: 'host',
+        $pool: network.$pool,
+        $xapi: xapi,
+        $metrics: metrics,
+        metrics: metrics.$ref,
+        enabled: true,
+        PIFs: [accessPif.$ref],
+        $PIFs: [accessPif, transportPif],
+      }
+      accessPif.$host = hosts[ref]
+      accessPif.$pool = network.$pool
+      accessPif.$type = 'PIF'
+
+      legs[ref] = new Set()
+      controller.ovsdbClients[ref] = {
+        host: hosts[ref],
+        addInterfaceAndPort: async (network, ip) => {
+          // same as the real client: nothing is created without connection or without bridge
+          if (!metrics.live || !accessPif.currently_attached) {
+            return
+          }
+          legs[ref].add(ip)
+          return 'xapi1'
+        },
+        resetForNetwork: async () => {
+          if (metrics.live) {
+            legs[ref].clear()
+          }
+        },
+      }
+    }
+
+    network.$PIFs = [hosts.h0.$PIFs[0]]
+    xapi.getRecord = async () => network
+    xapi.barrier = async ref => hosts[ref]
+    xapi.getObjectByRef = ref => Object.values(hosts).find(host => host.PIFs[0] === ref).$PIFs[0]
+    xapi.call = async (method, ref) => {
+      assert.equal(method, 'PIF.plug')
+      plugged.push(ref)
+      xapi.getObjectByRef(ref).currently_attached = true
+    }
+    xapi.objects.indexes = {
+      type: {
+        host: hosts,
+        host_metrics: Object.fromEntries(Object.values(hosts).map(host => [host.metrics, host.$metrics])),
+        tunnel: Object.fromEntries(
+          Object.values(hosts).map(host => [host.$ref, host.$PIFs[0].$tunnel_access_PIF_of[0]])
+        ),
+      },
+    }
+
+    const privateNetwork = new PrivateNetwork(controller, 'privnet', hosts.h2)
+    return { controller, xapi, hosts, legs, network, plugged, privateNetwork }
+  }
+
+  const sorted = legs => Object.fromEntries(Object.entries(legs).map(([ref, ips]) => [ref, [...ips].sort()]))
+
+  // Same order as XAPI on a clean shutdown: the host is disabled, then marked as not live
+  async function shutDownCenter({ controller, hosts }) {
+    hosts.h2.enabled = false
+    await controller._hostUpdated(hosts.h2)
+    hosts.h2.$metrics.live = false
+    await controller._hostMetricsUpdated(hosts.h2.$metrics)
+  }
+
+  async function createStar(ctx) {
+    // the pool is managed only when its private network is created, not when XO connects to it
+    await ctx.controller._manageXapi(ctx.xapi)
+    await ctx.privateNetwork.addNetwork(ctx.network)
+    assert.deepEqual(sorted(ctx.legs), { h0: [IPS.h2], h1: [IPS.h2], h2: [IPS.h0, IPS.h1] })
+  }
+
+  it('elects a new center at once, without a leg to the dead one', async () => {
+    const ctx = setup()
+    await createStar(ctx)
+    await shutDownCenter(ctx)
+
+    assert.equal(ctx.privateNetwork.center.$ref, 'h0')
+    assert.deepEqual([...ctx.legs.h0], [IPS.h1])
+    assert.deepEqual([...ctx.legs.h1], [IPS.h0])
+  })
+
+  it('creates no leg to a live host whose access PIF is unplugged', async () => {
+    const ctx = setup()
+    await createStar(ctx)
+    const accessPif = ctx.hosts.h2.$PIFs[0]
+    accessPif.currently_attached = false
+    await ctx.controller._pifUpdated(accessPif)
+
+    assert.equal(ctx.privateNetwork.center.$ref, 'h0')
+    assert.deepEqual([...ctx.legs.h0], [IPS.h1])
+  })
+
+  it('adds the host back once it is live and enabled', async () => {
+    const ctx = setup()
+    await createStar(ctx)
+    await shutDownCenter(ctx)
+
+    // At boot, XAPI marks the host as live while it is still disabled, and doesn't plug the access PIF
+    ctx.hosts.h2.$PIFs[0].currently_attached = false
+    ctx.hosts.h2.$metrics.live = true
+    await ctx.controller._hostMetricsUpdated(ctx.hosts.h2.$metrics)
+    assert.deepEqual(ctx.plugged, [])
+
+    ctx.hosts.h2.enabled = true
+    await ctx.controller._hostUpdated(ctx.hosts.h2)
+    assert.deepEqual(ctx.plugged, ['h2-access'])
+    // its legs from when it was the center are gone
+    assert.deepEqual(sorted(ctx.legs), { h0: [IPS.h1, IPS.h2], h1: [IPS.h0], h2: [IPS.h0] })
+  })
+
+  it('adds back a host which stayed enabled', async () => {
+    const ctx = setup()
+    await createStar(ctx)
+    const { $metrics } = ctx.hosts.h2
+    $metrics.live = false
+    await ctx.controller._hostMetricsUpdated($metrics)
+    $metrics.live = true
+    await ctx.controller._hostMetricsUpdated($metrics)
+    assert.deepEqual(sorted(ctx.legs), { h0: [IPS.h1, IPS.h2], h1: [IPS.h0], h2: [IPS.h0] })
   })
 })

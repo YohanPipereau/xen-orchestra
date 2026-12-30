@@ -292,6 +292,8 @@ class SDNController extends EventEmitter {
     this.privateNetworks = {}
     // Detection of field changes in host-metric
     this._hostLiveStates = new Map()
+    // Hosts seen live again but not enabled yet: they join their private networks once enabled
+    this._hostsToRejoin = new Set()
 
     this._networks = new Map()
     this._starCenters = new Map()
@@ -485,6 +487,8 @@ class SDNController extends EventEmitter {
 
     this._networks.clear()
     this._starCenters.clear()
+    this._hostLiveStates.clear()
+    this._hostsToRejoin.clear()
 
     this._cleaners.forEach(cleaner => cleaner())
     this._cleaners = []
@@ -526,7 +530,6 @@ class SDNController extends EventEmitter {
       for (const host of hosts) {
         this._getOrCreateOvsdbClient(host)
         await this._getOrCreateOfChannel(host)
-        this._hostLiveStates.set(host.$metrics.$id, host.$metrics.live)
       }
 
       // Add already existing private networks
@@ -1170,6 +1173,11 @@ class SDNController extends EventEmitter {
 
     const { objects } = xapi
 
+    // Not only on connection: a pool can be managed later, when its first private network is created
+    for (const hostMetrics of Object.values(objects.indexes?.type.host_metrics ?? {})) {
+      this._hostLiveStates.set(hostMetrics.$id, hostMetrics.live)
+    }
+
     const objectsRemovedXapi = this._objectsRemoved.bind(this, xapi)
     objects.on('add', this._objectsAdded)
     objects.on('update', this._objectsUpdated)
@@ -1203,6 +1211,8 @@ class SDNController extends EventEmitter {
         }
         this._getOrCreateOvsdbClient(object)
         await this._getOrCreateOfChannel(object)
+      } else if ($type === 'host_metrics') {
+        this._hostLiveStates.set(object.$id, object.live)
       } else if ($type === 'PIF') {
         log.debug('New PIF', {
           device: object.device,
@@ -1335,6 +1345,10 @@ class SDNController extends EventEmitter {
   }
 
   async _hostUpdated(host) {
+    if (host.enabled && this._hostsToRejoin.delete(host.$ref)) {
+      await this._addHostToPoolPrivateNetworks(host)
+    }
+
     let i
     if (!host.enabled || host.PIFs.length === 0 || (i = this._newHosts.findIndex(_ => _.$ref === host.$ref)) === -1) {
       return
@@ -1370,13 +1384,23 @@ class SDNController extends EventEmitter {
     const host = Object.values(hostMetrics.$xapi.objects.indexes.type.host ?? {}).find(
       host => host.metrics === hostMetrics.$ref
     )
-    if (host === undefined || !host.enabled || this.ovsdbClients[host.$ref] === undefined) {
+    if (host === undefined || this.ovsdbClients[host.$ref] === undefined) {
       return
     }
 
-    return hostMetrics.live
-      ? await this._addHostToPoolPrivateNetworks(host) // false → true: back after an outage
-      : this._hostUnreachable(host) // true → false: lost
+    // At boot, XAPI marks a host as live long before it finishes its startup and enables it
+    if (!hostMetrics.live) {
+      // Host is poweroff or xapi service is down because of
+      // clean-shutdown, hard-shutdown or xapi service stop
+      this._hostsToRejoin.delete(host.$ref)
+      return this._hostUnreachable(host)
+    } else if (hostMetrics.live && !host.enabled) {
+      // Host is shutting down or in the middle of start up
+      return this._hostsToRejoin.add(host.$ref)
+    } else if (hostMetrics.live && host.enabled) {
+      // Host is back online
+      return this._addHostToPoolPrivateNetworks(host)
+    }
   }
 
   async _vmUpdated(vm) {
@@ -1556,6 +1580,9 @@ class SDNController extends EventEmitter {
 
   async _addHostToPrivateNetwork(host, privateNetwork, tunnel) {
     await this._plugAccessPif(host, tunnel)
+    if (privateNetwork.center === undefined) {
+      return this._electNewCenter(privateNetwork)
+    }
     const centerNetwork = privateNetwork.networks[privateNetwork.center.$pool.uuid]
     const starCenterTunnel = getHostTunnelForNetwork(privateNetwork.center, centerNetwork.$ref)
     await tunnel.set_status({ active: 'false' })
@@ -1579,6 +1606,11 @@ class SDNController extends EventEmitter {
         const transportPif = await privateNetwork.getTransportPif(network)
         const hostPif = host.$PIFs.find(pif => pif.network === transportPif.network)
         tunnel = await createTunnel(host, network, hostPif)
+      }
+
+      // The host may come back with legs to a former center
+      if (privateNetwork.center?.$ref !== host.$ref) {
+        await this.ovsdbClients[host.$ref]?.resetForNetwork(network, privateNetwork.uuid)
       }
       await this._addHostToPrivateNetwork(host, privateNetwork, tunnel)
     }
