@@ -560,6 +560,16 @@ describe('a star when a host goes down', () => {
     assert.deepEqual([...ctx.legs.h1], [IPS.h0])
   })
 
+  it('creates no leg to a dead host when one of its PIFs is updated', async () => {
+    const ctx = setup()
+    await createStar(ctx)
+    await shutDownCenter(ctx)
+    // its access PIF stays marked as attached until it boots again
+    await ctx.controller._pifUpdated(ctx.hosts.h2.$PIFs[0])
+
+    assert.deepEqual([...ctx.legs.h0], [IPS.h1])
+  })
+
   it('creates no leg to a live host whose access PIF is unplugged', async () => {
     const ctx = setup()
     await createStar(ctx)

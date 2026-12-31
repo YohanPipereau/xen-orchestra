@@ -46,6 +46,12 @@ export class PrivateNetwork {
       return
     }
 
+    if (!host.$metrics.live) {
+      // The center would create a leg to a dead host. It will be added when it is back
+      log.debug('Host not live, not added', { privateNetwork: this.uuid, host: host.name_label })
+      return
+    }
+
     const hostClient = this.controller.ovsdbClients[host.$ref]
     if (hostClient === undefined) {
       log.error('No OVSDB client found', {
